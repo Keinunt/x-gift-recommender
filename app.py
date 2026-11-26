@@ -397,7 +397,63 @@ def evidence_md(item, links) -> str:
     return " · ".join(parts)
 
 
-def render_result(res):
+def _ev_urls(item, links):
+    out = []
+    for n in item.get("evidence_ids") or []:
+        u = links.get(str(n).lstrip("#"))
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def result_markdown(res, cond=None) -> str:
+    p, links = res["profile"], res.get("links", {})
+    L = [f"# @{res['handle']} 선물 추천", ""]
+    if cond:
+        L.append(f"- 조건: {cond.get('occasion','')} · {cond.get('relation','')} · "
+                 f"예산 {int(cond.get('budget', 0)):,}원" + (f" · {cond['extra']}" if cond.get("extra") else ""))
+    L.append(f"- 분석한 게시물: {res.get('n', '?')}개")
+    L += ["", "## 취향 요약", p.get("summary", ""), ""]
+    for title, key, name in (("관심사", "interests", "name"), ("위시 신호", "wishlist", "item")):
+        if p.get(key):
+            L.append(f"### {title}")
+            for it in p[key]:
+                extra = f" ({it['strength']})" if it.get("strength") else ""
+                src = " ".join(f"[원문{k}]({u})" for k, u in enumerate(_ev_urls(it, links), 1))
+                L.append(f"- **{it[name]}**{extra} — {it.get('evidence','')} {src}".rstrip())
+            L.append("")
+    L.append("## 추천 선물")
+    for i, r in enumerate(res["recs"], 1):
+        q = urllib.parse.quote(r.get("search_keyword") or r["name"])
+        src = " ".join(f"[원문{k}]({u})" for k, u in enumerate(_ev_urls(r, links), 1))
+        L += [f"### {i}. {r['name']} · {r.get('price','')} · 확신도 {r.get('confidence','')}",
+              r.get("why", ""),
+              f"- 근거: {r.get('evidence','')} {src}".rstrip(),
+              f"- [네이버쇼핑](https://search.shopping.naver.com/search/all?query={q}) · "
+              f"[쿠팡](https://www.coupang.com/np/search?q={q})", ""]
+    return "\n".join(L)
+
+
+def result_html(md: str, title: str) -> str:
+    import html as H
+    out = []
+    for line in md.split("\n"):
+        t = H.escape(line)
+        t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+        t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        if t.startswith("### "): out.append(f"<h3>{t[4:]}</h3>")
+        elif t.startswith("## "): out.append(f"<h2>{t[3:]}</h2>")
+        elif t.startswith("# "): out.append(f"<h1>{t[2:]}</h1>")
+        elif t.startswith("- "): out.append(f"<li>{t[2:]}</li>")
+        elif t: out.append(f"<p>{t}</p>")
+    return (f'<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{H.escape(title)}</title>'
+            '<style>body{font-family:system-ui,sans-serif;max-width:680px;margin:auto;padding:16px;line-height:1.6}'
+            'h3{margin-bottom:4px}li{margin-left:1em}a{color:#1d9bf0}</style></head><body>'
+            + "\n".join(out) + "</body></html>")
+
+
+def render_result(res, cond=None, job_id=""):
     p = res["profile"]
     links = res.get("links", {})
     st.subheader(f"@{res['handle']} 취향 요약")
@@ -418,6 +474,20 @@ def render_result(res):
         st.json(p)
 
     st.subheader("추천 선물")
+    _render_recs(res, links)
+
+    st.divider()
+    md = result_markdown(res, cond)
+    stamp = time.strftime("%Y%m%d")
+    fname = f"선물추천_{res['handle']}_{stamp}"
+    c1, c2 = st.columns(2)
+    c1.download_button("💾 저장 (HTML)", result_html(md, fname), f"{fname}.html", "text/html",
+                       use_container_width=True, help="휴대폰에서 열면 링크까지 눌리는 페이지로 보여요.")
+    c2.download_button("📝 저장 (Markdown)", md, f"{fname}.md", "text/markdown",
+                       use_container_width=True, help="메모 앱·노션·옵시디언에 붙여넣기 좋은 형식이에요.")
+
+
+def _render_recs(res, links):
     for i, r in enumerate(res["recs"], 1):
         with st.container(border=True):
             st.markdown(f"**{i}. {r['name']}** · {r.get('price','')} · 확신도 {r.get('confidence','')}")
@@ -438,14 +508,41 @@ def watch_job(job_id: str):
     st.info(f"{job.get('step', '시작 중')}\n\n다른 앱에 다녀와도 서버에서 계속 진행돼요. 이 화면은 자동으로 갱신돼요.")
 
 
-cleanup_old()
+cleanup_old(days=7)
+
+
+def recent_jobs(limit=15):
+    jobs = []
+    for name in os.listdir(BASE):
+        if name.startswith("job_") and name.endswith(".json"):
+            j = _read(os.path.join(BASE, name))
+            if j and j.get("status") == "done":
+                jobs.append((name[4:-5], j))
+    jobs.sort(key=lambda x: x[1].get("ts", 0), reverse=True)
+    return jobs[:limit]
+
+
+with st.expander("📂 최근 결과 (서버 보관 7일)"):
+    rj = recent_jobs()
+    if not rj:
+        st.caption("아직 저장된 결과가 없어요.")
+    for jid, j in rj:
+        c = j.get("cond") or {}
+        label = (f"@{j.get('handle','?')} · {time.strftime('%m/%d %H:%M', time.gmtime(j.get('ts', 0) + 9 * 3600))}"
+                 + (f" · {c.get('occasion','')}/{c.get('relation','')}/{int(c.get('budget', 0)) // 10000}만원" if c else "")
+                 + (f" · {c['extra'][:15]}" if c.get("extra") else ""))
+        if st.button(label, key=f"open_{jid}", use_container_width=True):
+            st.query_params["job"] = jid
+            st.rerun()
+    st.caption("서버가 재시작되면 사라질 수 있어요. 오래 보관할 결과는 아래 저장 버튼으로 내려받으세요.")
 
 if st.button("분석하고 추천받기", type="primary", use_container_width=True):
     if not (x_token and claude_key and handle):
         st.warning("키 두 개와 계정을 모두 입력해 주세요.")
         st.stop()
     new_id = uuid.uuid4().hex
-    job_update(new_id, status="running", step="시작 중", handle=handle)
+    job_update(new_id, status="running", step="시작 중", handle=handle, created=time.time(),
+               cond={"budget": budget, "relation": relation, "occasion": occasion, "extra": extra})
     threading.Thread(
         target=run_job, daemon=True,
         args=(new_id, handle, max_posts, include_replies, x_token, claude_key,
@@ -468,4 +565,4 @@ if job_id:
     elif job.get("status") == "error":
         st.error(f"오류: {job.get('error')}")
     elif job.get("status") == "done":
-        render_result(job["result"])
+        render_result(job["result"], job.get("cond"), job_id)
