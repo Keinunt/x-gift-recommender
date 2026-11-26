@@ -108,6 +108,8 @@ def fetch_x_raw(handle: str, max_posts: int, include_replies: bool, _token: str)
     if user.get("protected"):
         raise RuntimeError("비공개 계정이라 게시물을 읽을 수 없어요.")
     pinned = [t["text"] for t in body.get("includes", {}).get("tweets", [])]
+    pinned_posts = [{"id": t["id"], "date": "", "kind": "고정", "text": t["text"]}
+                    for t in body.get("includes", {}).get("tweets", []) if t.get("id")]
 
     posts, token = [], None
     while len(posts) < max_posts:
@@ -122,13 +124,15 @@ def fetch_x_raw(handle: str, max_posts: int, include_replies: bool, _token: str)
         r = x_get(f"{X_API}/users/{user['id']}/tweets", headers, params, "게시물 조회")
         page = r.json()
         for t in page.get("data", []):
-            kind = "RT" if any(x["type"] == "retweeted" for x in t.get("referenced_tweets", []) or []) else "글"
-            posts.append({"date": t.get("created_at", "")[:10], "kind": kind, "text": t["text"]})
+            rt = [x for x in (t.get("referenced_tweets") or []) if x.get("type") == "retweeted"]
+            kind = "RT" if rt else "글"
+            link_id = rt[0]["id"] if rt else t["id"]  # RT는 원문으로 연결
+            posts.append({"id": link_id, "date": t.get("created_at", "")[:10], "kind": kind, "text": t["text"]})
         token = page.get("meta", {}).get("next_token")
         if not token:
             break
 
-    return {"user": user, "pinned": pinned, "posts": posts[:max_posts]}
+    return {"user": user, "pinned": pinned, "posts": pinned_posts + posts[:max_posts]}
 
 
 # ---------- Claude ----------
@@ -156,7 +160,8 @@ JSON_RULES = ("출력 규칙: 값 안에서는 큰따옴표(\")를 쓰지 말고
 
 def analyze_profile(client, data):
     u = data["user"]
-    posts_txt = "\n".join(f"[{p['date']}][{p['kind']}] {p['text']}" for p in data["posts"])
+    posts_txt = "\n".join(f"[#{n}][{p['date']}][{p['kind']}] {p['text']}"
+                          for n, p in enumerate(data["posts"], 1))
     prompt = f"""다음은 X 계정 @{u['username']} ({u.get('name','')})의 공개 프로필과 최근 게시물이야.
 선물 추천을 위해 이 사람의 취향을 분석해줘.
 
@@ -166,10 +171,10 @@ def analyze_profile(client, data):
 - 이미 샀거나 가진 물건은 owned에 넣어 (추천에서 제외할 용도).
 - 건강·정치·종교 등 민감한 특성은 추론하지 마.
 - RT는 본인 글보다 약한 신호로 취급.
+- 각 게시물 앞의 [#번호]를 evidence_ids에 근거로 적어 (최대 3개, 실제 근거가 된 것만).
 
 [소개] {u.get('description','')}
 [위치] {u.get('location','')}
-[고정 트윗] {' / '.join(data['pinned'])}
 
 [게시물]
 {posts_txt}
@@ -177,9 +182,9 @@ def analyze_profile(client, data):
 JSON만 출력 (interests·wishlist·owned는 각 최대 8개): {JSON_RULES}
 {{
   "summary": "한두 문장 요약",
-  "interests": [{{"name": "", "strength": "상/중/하", "evidence": "근거가 된 게시물 짧은 발췌"}}],
+  "interests": [{{"name": "", "strength": "상/중/하", "evidence": "근거가 된 게시물 짧은 발췌", "evidence_ids": [12, 40]}}],
   "likes": ["좋아하는 브랜드·작품·캐릭터·음식 등"],
-  "wishlist": [{{"item": "", "evidence": ""}}],
+  "wishlist": [{{"item": "", "evidence": "", "evidence_ids": [3]}}],
   "owned": ["이미 가진 것"],
   "dislikes": ["싫어하는 것"],
   "style": "선호 스타일/미감 (근거 있을 때만)"
@@ -205,6 +210,7 @@ def recommend(client, handle, profile, budget, relation, occasion, extra):
 - 뻔한 범용 선물(상품권, 텀블러 등)은 최대 1개.
 - 관계에 비해 부담스럽거나 너무 사적인 선물은 피해.
 - 8개 추천, 확신도 높은 순.
+- evidence_ids에는 취향 분석에 있는 evidence_ids 중 이 선물의 근거가 되는 번호를 그대로 옮겨 (최대 3개).
 
 JSON만 출력: {JSON_RULES}
 {{"recommendations": [{{
@@ -212,6 +218,7 @@ JSON만 출력: {JSON_RULES}
   "price": "예상 가격대",
   "why": "왜 좋아할지 (취향과 연결)",
   "evidence": "근거 게시물 짧은 발췌",
+  "evidence_ids": [12],
   "search_keyword": "쇼핑몰 검색용 키워드",
   "confidence": "상/중/하"
 }}]}}"""
@@ -251,9 +258,29 @@ def cleanup_old(days: int = 3) -> None:
             pass
 
 
+def cache_key(handle: str, max_posts: int, include_replies: bool) -> str:
+    return hashlib.sha1(f"v2|{handle.lower()}|{max_posts}|{include_replies}".encode()).hexdigest()[:16]
+
+
+def get_profile(client, handle, max_posts, include_replies, data, redo=False):
+    """취향 분석 결과를 게시물 캐시와 같은 키로 저장. 게시물이 새로 수집된 뒤에는 다시 분석."""
+    key = cache_key(handle, max_posts, include_replies)
+    ppath = os.path.join(BASE, f"p_{key}.json")
+    xpath = os.path.join(BASE, f"x_{key}.json")
+    if not redo and os.path.exists(ppath) and os.path.exists(xpath):
+        fresh = (time.time() - os.path.getmtime(ppath) < CACHE_TTL
+                 and os.path.getmtime(ppath) >= os.path.getmtime(xpath))
+        cached = _read(ppath) if fresh else None
+        if cached:
+            return cached, True
+    profile = analyze_profile(client, data)
+    _write(ppath, profile)
+    return profile, False
+
+
 def fetch_x(handle: str, max_posts: int, include_replies: bool, token: str):
     """24시간 디스크 캐시. 끊겼다 다시 실행해도 X 비용이 또 나가지 않는다."""
-    key = hashlib.sha1(f"{handle.lower()}|{max_posts}|{include_replies}".encode()).hexdigest()[:16]
+    key = cache_key(handle, max_posts, include_replies)
     path = os.path.join(BASE, f"x_{key}.json")
     if os.path.exists(path) and time.time() - os.path.getmtime(path) < CACHE_TTL:
         cached = _read(path)
@@ -262,6 +289,13 @@ def fetch_x(handle: str, max_posts: int, include_replies: bool, token: str):
     data = fetch_x_raw(handle, max_posts, include_replies, token)
     _write(path, data)
     return data
+
+
+def post_links(data) -> dict:
+    """프롬프트의 게시물 번호(#n) → 트윗 URL."""
+    name = data["user"]["username"]
+    return {str(n): f"https://x.com/{name}/status/{p['id']}"
+            for n, p in enumerate(data["posts"], 1) if p.get("id")}
 
 
 def job_path(job_id: str) -> str:
@@ -275,7 +309,7 @@ def job_update(job_id: str, **fields) -> None:
 
 
 def run_job(job_id, handle, max_posts, include_replies, x_token, claude_key,
-            budget, relation, occasion, extra):
+            budget, relation, occasion, extra, redo_profile=False):
     """백그라운드 스레드: 브라우저 연결과 무관하게 서버에서 끝까지 실행."""
     try:
         client = Anthropic(api_key=claude_key)
@@ -284,11 +318,14 @@ def run_job(job_id, handle, max_posts, include_replies, x_token, claude_key,
         if not data["posts"]:
             raise RuntimeError("읽을 수 있는 게시물이 없어요.")
         job_update(job_id, step=f"🧠 취향 분석 중 (게시물 {len(data['posts'])}개)")
-        profile = analyze_profile(client, data)
+        profile, reused = get_profile(client, handle, max_posts, include_replies, data, redo_profile)
+        if reused:
+            job_update(job_id, step="🎁 저장된 취향 분석으로 선물 고르는 중")
         job_update(job_id, step="🎁 선물 고르는 중")
         recs = recommend(client, handle, profile, budget, relation, occasion, extra)
         job_update(job_id, status="done", step="완료",
-                   result={"handle": handle, "profile": profile, "recs": recs, "n": len(data["posts"])})
+                   result={"handle": handle, "profile": profile, "recs": recs, "n": len(data["posts"]),
+                           "links": post_links(data)})
     except Exception as e:
         job_update(job_id, status="error", error=str(e))
 
@@ -335,6 +372,8 @@ extra = st.text_input("추가 요청 (선택)", placeholder="예: 실용적인 �
 with st.expander("⚙️ 수집 옵션"):
     max_posts = st.slider("읽을 게시물 수", 50, 500, 200, step=50)
     include_replies = st.checkbox("답글 포함", value=False)
+    redo_profile = st.checkbox("취향 분석 다시 하기", value=False,
+                               help="끄면 같은 계정·옵션의 24시간 이내 분석 결과를 재사용하고 선물 추천만 새로 해요.")
     if st.button("🔌 X 연결 테스트 (@XDevelopers 조회)"):
         try:
             r = x_get(f"{X_API}/users/by/username/XDevelopers",
@@ -342,16 +381,39 @@ with st.expander("⚙️ 수집 옵션"):
             st.success(f"연결 OK: {r.json().get('data', {}).get('name')} — 문제는 입력한 계정 쪽이에요.")
         except Exception as e:
             st.error(str(e))
-    st.caption(f"예상 X API 비용: 약 ${max_posts * 0.005:.2f} (게시물 1개당 $0.005 기준, 같은 조건은 24시간 캐시)")
+    st.caption(f"예상 X API 비용: 약 ${max_posts * 0.005:.2f} (게시물 1개당 $0.005 기준, 같은 계정·옵션은 24시간 캐시)")
+
+def evidence_md(item, links) -> str:
+    """'근거: “발췌” · 원문 1 · 원문 2' 형식. 링크가 없으면 발췌만."""
+    parts = []
+    if item.get("evidence"):
+        parts.append(f"근거: “{item['evidence']}”")
+    urls = []
+    for n in item.get("evidence_ids") or []:
+        u = links.get(str(n).lstrip("#"))
+        if u and u not in urls:
+            urls.append(u)
+    parts += [f"[원문 {k}]({u})" for k, u in enumerate(urls, 1)]
+    return " · ".join(parts)
+
 
 def render_result(res):
     p = res["profile"]
+    links = res.get("links", {})
     st.subheader(f"@{res['handle']} 취향 요약")
     st.write(p.get("summary", ""))
     if p.get("interests"):
-        st.markdown("**관심사** · " + ", ".join(f"{i['name']}({i.get('strength','')})" for i in p["interests"]))
+        st.markdown("**관심사**")
+        for it in p["interests"]:
+            ev = evidence_md(it, links)
+            st.markdown(f"- **{it['name']}** ({it.get('strength','')})" + (f"  \n  {ev}" if ev else ""))
     if p.get("wishlist"):
-        st.markdown("**위시 신호** · " + ", ".join(w["item"] for w in p["wishlist"]))
+        st.markdown("**위시 신호**")
+        for w in p["wishlist"]:
+            ev = evidence_md(w, links)
+            st.markdown(f"- **{w['item']}**" + (f"  \n  {ev}" if ev else ""))
+    if not links:
+        st.caption("이 결과는 원문 링크 기능 이전에 만든 것이라 링크가 없어요.")
     with st.expander("분석 상세 보기"):
         st.json(p)
 
@@ -360,8 +422,9 @@ def render_result(res):
         with st.container(border=True):
             st.markdown(f"**{i}. {r['name']}** · {r.get('price','')} · 확신도 {r.get('confidence','')}")
             st.write(r.get("why", ""))
-            if r.get("evidence"):
-                st.caption(f"근거: “{r['evidence']}”")
+            ev = evidence_md(r, links)
+            if ev:
+                st.markdown(ev)
             st.markdown(shop_links(r.get("search_keyword") or r["name"]))
 
 
@@ -386,7 +449,7 @@ if st.button("분석하고 추천받기", type="primary", use_container_width=Tr
     threading.Thread(
         target=run_job, daemon=True,
         args=(new_id, handle, max_posts, include_replies, x_token, claude_key,
-              budget, relation, occasion, extra),
+              budget, relation, occasion, extra, redo_profile),
     ).start()
     st.query_params["job"] = new_id  # 주소에 작업 번호를 남겨 두면 끊겼다 돌아와도 이어서 볼 수 있다
     st.rerun()
